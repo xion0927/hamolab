@@ -1,10 +1,12 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 
 const environmentSchema = z.object({
   url: z.string().url(),
   key: z.string().min(1),
 });
+
+let supabaseClient: SupabaseClient | null = null;
 
 export function getSupabaseClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -17,5 +19,8 @@ export function getSupabaseClient() {
     throw new Error("Supabase URL or anon key is invalid. Check .env.local.");
   }
 
-  return createClient(parsed.data.url, parsed.data.key);
+  if (!supabaseClient) {
+    supabaseClient = createClient(parsed.data.url, parsed.data.key);
+  }
+  return supabaseClient;
 }

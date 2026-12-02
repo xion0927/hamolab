@@ -7,6 +7,8 @@ create table if not exists public.songs (
   updated_at timestamptz not null default now()
 );
 
+grant select, insert, update, delete on table public.songs to anon;
+
 alter table public.songs enable row level security;
 
 create policy "Allow anonymous song access"
