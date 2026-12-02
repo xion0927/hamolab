@@ -5,6 +5,14 @@ export const songSchema = z.object({
   title: z.string().min(1),
   bpm: z.number().int().min(30).max(300),
   abc_content: z.string(),
+  member_ranges: z.record(
+    z.string(),
+    z.object({
+      memberName: z.string(),
+      minMidi: z.number().int().min(0).max(127),
+      maxMidi: z.number().int().min(0).max(127),
+    }).refine((range) => range.minMidi <= range.maxMidi),
+  ).optional(),
   created_at: z.string().optional(),
   updated_at: z.string().optional(),
 });

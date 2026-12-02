@@ -4,6 +4,7 @@ import abcjs from "abcjs";
 import {
   CircleStop,
   Disc3,
+  FileUp,
   ListMusic,
   Minus,
   Music2,
@@ -13,9 +14,19 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { parseMusicXml } from "@/lib/musicxml";
 import { sampleSong, songListSchema, songSchema, type Song } from "@/lib/song";
 import { getSupabaseClient } from "@/lib/supabase";
+import {
+  findRangeViolations,
+  getAbcVoices,
+  getDefaultMemberRange,
+  midiToPitchName,
+  standardMemberRanges,
+  type AbcVoice,
+  type MemberRange,
+} from "@/lib/vocalRange";
 
 const storageKey = "hamolab.songs.v1";
 const parts = [
@@ -27,6 +38,57 @@ const parts = [
 
 type SaveState = "saved" | "dirty" | "saving" | "error";
 type PartId = (typeof parts)[number]["id"];
+type StorageMode = "local" | "supabase";
+
+interface RangeVoiceRow {
+  id: string;
+  name: string;
+}
+
+interface SupabaseErrorDetails {
+  code?: string;
+  message?: string;
+  details?: string | null;
+  hint?: string | null;
+}
+
+function createDefaultRanges(): Record<string, MemberRange> {
+  return Object.fromEntries(
+    Object.entries(standardMemberRanges).map(([name, range]) => [name, { ...range }]),
+  );
+}
+
+function presetForVoice(voice: AbcVoice): string | undefined {
+  const identity = `${voice.name} ${voice.id}`.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  if (/\b(lead|melody)\b/.test(identity)) return "Lead";
+  if (/\b(top|soprano)\b/.test(identity)) return "Top";
+  if (/\b(2nd|second|alto)\b/.test(identity)) return "2nd";
+  if (/\b(3rd|third|baritone)\b/.test(identity)) return "3rd";
+  if (/\bbass\b/.test(identity)) return "Bass";
+  if (/\b(vp|vocal percussion)\b/.test(identity)) return "VP";
+  return undefined;
+}
+
+function buildRangeRows(voices: AbcVoice[]): RangeVoiceRow[] {
+  const assignedVoiceIds = new Set<string>();
+  const standardRows = Object.keys(standardMemberRanges).map((name) => {
+    const voice = voices.find(
+      (candidate) => !assignedVoiceIds.has(candidate.id) && presetForVoice(candidate) === name,
+    );
+    if (voice) assignedVoiceIds.add(voice.id);
+    return { id: voice?.id ?? name, name: voice?.name ?? name };
+  });
+  const extraRows = voices
+    .filter((voice) => !assignedVoiceIds.has(voice.id))
+    .map((voice) => ({ id: voice.id, name: voice.name }));
+  return [...standardRows, ...extraRows];
+}
+
+function isMissingMemberRangesColumn(error: SupabaseErrorDetails): boolean {
+  const message = [error.message, error.details, error.hint].filter(Boolean).join(" ").toLowerCase();
+  return (error.code === "42703" || error.code === "PGRST204")
+    && message.includes("member_ranges");
+}
 
 function readLocalSongs(): Song[] {
   const stored = window.localStorage.getItem(storageKey);
@@ -39,6 +101,12 @@ function readLocalSongs(): Song[] {
   return parsed.data.length > 0 ? parsed.data : [sampleSong];
 }
 
+function writeLocalSong(song: Song): void {
+  const localSongs = readLocalSongs();
+  const nextSongs = [song, ...localSongs.filter((existing) => existing.id !== song.id)];
+  window.localStorage.setItem(storageKey, JSON.stringify(nextSongs));
+}
+
 function withTempo(abc: string, bpm: number): string {
   const tempoLine = `Q:1/4=${bpm}`;
   if (/^Q:.*$/m.test(abc)) return abc.replace(/^Q:.*$/m, tempoLine);
@@ -47,6 +115,7 @@ function withTempo(abc: string, bpm: number): string {
 
 export function Studio() {
   const scoreRef = useRef<HTMLDivElement>(null);
+  const musicXmlInputRef = useRef<HTMLInputElement>(null);
   const synthRef = useRef<abcjs.MidiBuffer | null>(null);
   const timingRef = useRef<abcjs.TimingCallbacks | null>(null);
   const [songs, setSongs] = useState<Song[]>([sampleSong]);
@@ -55,9 +124,13 @@ export function Studio() {
   const [bpm, setBpm] = useState(sampleSong.bpm);
   const [bpmText, setBpmText] = useState(String(sampleSong.bpm));
   const [abcContent, setAbcContent] = useState(sampleSong.abc_content);
+  const [memberRanges, setMemberRanges] = useState<Record<string, MemberRange>>(createDefaultRanges);
   const [saveState, setSaveState] = useState<SaveState>("dirty");
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoadingSongs, setIsLoadingSongs] = useState(true);
+  const [storageMode, setStorageMode] = useState<StorageMode>("supabase");
+  const [activeLowerPanel, setActiveLowerPanel] = useState<"mixer" | "ranges">("mixer");
+  const [isDraggingMusicXml, setIsDraggingMusicXml] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const [renderError, setRenderError] = useState("");
   const [partVolumes, setPartVolumes] = useState<Record<PartId, number>>({
@@ -67,6 +140,12 @@ export function Studio() {
     bass: 76,
   });
   const [mutedParts, setMutedParts] = useState<PartId[]>([]);
+  const abcVoices = useMemo(() => getAbcVoices(abcContent), [abcContent]);
+  const rangeRows = useMemo(() => buildRangeRows(abcVoices), [abcVoices]);
+  const rangeViolations = useMemo(
+    () => findRangeViolations(abcContent, memberRanges),
+    [abcContent, memberRanges],
+  );
 
   const stopPlayback = useCallback(() => {
     timingRef.current?.stop();
@@ -84,17 +163,30 @@ export function Studio() {
         if (client) {
           const { data, error } = await client
             .from("songs")
-            .select("id,title,bpm,abc_content,created_at,updated_at")
+            .select("id,title,bpm,abc_content,member_ranges,created_at,updated_at")
             .order("updated_at", { ascending: false });
+          if (error && isMissingMemberRangesColumn(error)) {
+            const localSongs = readLocalSongs();
+            if (active) {
+              setSongs(localSongs);
+              setStorageMode("local");
+              setStatusMessage("member_ranges 未適用のため、このブラウザーに保存します");
+            }
+            return;
+          }
           if (error) throw new Error(`Supabase 読み込み失敗: ${error.message}`);
           const parsed = songListSchema.safeParse(data);
           if (!parsed.success) throw new Error("Supabase の楽曲データ形式が正しくありません。");
-          if (active && parsed.data.length > 0) setSongs(parsed.data);
-          setStatusMessage("Supabase に接続中");
+          if (active) {
+            if (parsed.data.length > 0) setSongs(parsed.data);
+            setStorageMode("supabase");
+            setStatusMessage("Supabase に接続中");
+          }
         } else {
           const localSongs = readLocalSongs();
           if (active) {
             setSongs(localSongs);
+            setStorageMode("local");
             setStatusMessage("ローカル保存");
           }
         }
@@ -148,6 +240,20 @@ export function Studio() {
     };
   }, [abcContent, bpm, stopPlayback]);
 
+  useEffect(() => {
+    const host = scoreRef.current;
+    if (!host) return;
+    host.querySelectorAll(".abcjs-range-warning").forEach((element) => {
+      element.classList.remove("abcjs-range-warning");
+    });
+    for (const violation of rangeViolations) {
+      const selector = `.abcjs-v${violation.voiceIndex}.abcjs-m${violation.measure - 1}.abcjs-n${violation.noteIndex}`;
+      host.querySelectorAll(selector).forEach((element) => {
+        element.classList.add("abcjs-range-warning");
+      });
+    }
+  }, [rangeViolations]);
+
   const markDirty = () => setSaveState("dirty");
 
   const selectSong = (song: Song) => {
@@ -158,6 +264,7 @@ export function Studio() {
     setBpm(song.bpm);
     setBpmText(String(song.bpm));
     setAbcContent(song.abc_content);
+    setMemberRanges(song.member_ranges ?? createDefaultRanges());
     setSaveState("saved");
     setStatusMessage("");
   };
@@ -170,7 +277,45 @@ export function Studio() {
     setBpm(120);
     setBpmText("120");
     setAbcContent(sampleSong.abc_content);
+    setMemberRanges(createDefaultRanges());
     setSaveState("dirty");
+  };
+
+  const importMusicXml = async (file: File) => {
+    if (!/\.musicxml$|\.xml$/i.test(file.name)) {
+      setStatusMessage("MusicXML ファイル（.musicxml / .xml）を選択してください。");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setStatusMessage("MusicXML ファイルは10MB以下にしてください。");
+      return;
+    }
+
+    try {
+      const imported = parseMusicXml(await file.text());
+      stopPlayback();
+      setActiveId("new");
+      setTitle(imported.title);
+      setBpm(imported.bpm);
+      setBpmText(String(imported.bpm));
+      setAbcContent(imported.abcContent);
+      setMemberRanges(createDefaultRanges());
+      setRenderError("");
+      setSaveState("dirty");
+      setActiveLowerPanel("ranges");
+      setStatusMessage(
+        `${file.name} を読み込みました · ${imported.voices.length}パート / ${imported.timeSignature} / ${imported.keySignature}`,
+      );
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : "MusicXML の読み込みに失敗しました。");
+    } finally {
+      if (musicXmlInputRef.current) musicXmlInputRef.current.value = "";
+    }
+  };
+
+  const handleMusicXmlFiles = (files: FileList | null) => {
+    const file = files?.[0];
+    if (file) void importMusicXml(file);
   };
 
   const saveSong = async () => {
@@ -182,13 +327,14 @@ export function Studio() {
       title: title.trim() || "Untitled Arrangement",
       bpm,
       abc_content: abcContent,
+      member_ranges: memberRanges,
       updated_at: now,
     };
 
     try {
       const client = getSupabaseClient();
       let savedSong = candidate;
-      if (client) {
+      if (client && storageMode !== "local") {
         const { data, error } = await client
           .from("songs")
           .upsert(
@@ -197,23 +343,25 @@ export function Studio() {
               title: candidate.title,
               bpm: candidate.bpm,
               abc_content: candidate.abc_content,
+              member_ranges: candidate.member_ranges ?? {},
               updated_at: now,
             },
             { onConflict: "id" },
           )
-          .select("id,title,bpm,abc_content,created_at,updated_at")
+          .select("id,title,bpm,abc_content,member_ranges,created_at,updated_at")
           .single();
-        if (error) throw new Error(`Supabase 保存失敗: ${error.message}`);
-        const parsed = songSchema.safeParse(data);
-        if (!parsed.success) throw new Error("Supabase から不正な楽曲データが返されました。");
-        savedSong = parsed.data;
+        if (error && isMissingMemberRangesColumn(error)) {
+          writeLocalSong(candidate);
+          setStorageMode("local");
+          setStatusMessage("member_ranges 未適用のため、このブラウザーに保存しました");
+        } else {
+          if (error) throw new Error(`Supabase 保存失敗: ${error.message}`);
+          const parsed = songSchema.safeParse(data);
+          if (!parsed.success) throw new Error("Supabase から不正な楽曲データが返されました。");
+          savedSong = parsed.data;
+        }
       } else {
-        const localSongs = readLocalSongs();
-        const nextSongs = [
-          candidate,
-          ...localSongs.filter((song) => song.id !== candidate.id),
-        ];
-        window.localStorage.setItem(storageKey, JSON.stringify(nextSongs));
+        writeLocalSong(candidate);
         setStatusMessage("このブラウザに保存しました");
       }
 
@@ -349,7 +497,7 @@ export function Studio() {
           <button
             type="button"
             onClick={() => void saveSong()}
-            disabled={saveState === "saving"}
+            disabled={isLoadingSongs || saveState === "saving"}
             className="flex h-8 items-center gap-1.5 bg-[#303f50] px-3 text-xs text-white hover:bg-[#263342] disabled:opacity-50"
           >
             <Save size={13} />
@@ -359,7 +507,24 @@ export function Studio() {
       </header>
 
       <div className="flex min-h-0 flex-1">
-        <aside className="flex w-[380px] shrink-0 flex-col border-r border-zinc-200 bg-[#fafaf9]">
+        <aside
+          className="relative flex w-[380px] shrink-0 flex-col border-r border-zinc-200 bg-[#fafaf9]"
+          onDragOver={(event) => {
+            event.preventDefault();
+            setIsDraggingMusicXml(true);
+          }}
+          onDragLeave={() => setIsDraggingMusicXml(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setIsDraggingMusicXml(false);
+            handleMusicXmlFiles(event.dataTransfer.files);
+          }}
+        >
+          {isDraggingMusicXml && (
+            <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center border border-dashed border-[#53677f] bg-white/95 font-mono text-xs text-[#53677f]">
+              Drop MusicXML file to import
+            </div>
+          )}
           <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-200 px-4">
             <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-600">
               <ListMusic size={14} />
@@ -403,7 +568,24 @@ export function Studio() {
               <Music2 size={14} />
               ABC Source
             </div>
-            <span className="font-mono text-[10px] text-zinc-400">UTF-8</span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-[10px] text-zinc-400">UTF-8</span>
+              <button
+                type="button"
+                onClick={() => musicXmlInputRef.current?.click()}
+                className="flex h-7 items-center gap-1 border border-zinc-300 px-2 text-[10px] text-zinc-600 hover:bg-white"
+              >
+                <FileUp size={12} />
+                MusicXML読込
+              </button>
+              <input
+                ref={musicXmlInputRef}
+                type="file"
+                accept=".musicxml,.xml,application/xml,text/xml"
+                className="hidden"
+                onChange={(event) => handleMusicXmlFiles(event.currentTarget.files)}
+              />
+            </div>
           </div>
           <textarea
             aria-label="ABC記法エディタ"
@@ -429,7 +611,7 @@ export function Studio() {
               Score Preview
             </div>
             <div className="font-mono text-[10px] tabular-nums text-zinc-400">
-              {bpm} BPM <span className="px-1">·</span> 4 voices
+              {bpm} BPM <span className="px-1">·</span> {abcVoices.length} voices
             </div>
           </div>
           <div className="min-h-0 flex-1 overflow-auto p-6">
@@ -448,64 +630,191 @@ export function Studio() {
             </div>
           </div>
 
-          <section className="shrink-0 border-t border-zinc-200 bg-[#fafaf9]">
-            <div className="flex h-10 items-center justify-between border-b border-zinc-200 px-5">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-600">
-                Part mixer
+          <section className="flex h-[230px] shrink-0 flex-col border-t border-zinc-200 bg-[#fafaf9]">
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-zinc-200 px-4">
+              <div className="flex h-full items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveLowerPanel("mixer")}
+                  className={`h-full border-b-2 px-2 text-[11px] font-semibold uppercase tracking-[0.1em] ${
+                    activeLowerPanel === "mixer"
+                      ? "border-[#53677f] text-zinc-800"
+                      : "border-transparent text-zinc-400"
+                  }`}
+                >
+                  Part mixer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveLowerPanel("ranges")}
+                  className={`h-full border-b-2 px-2 text-[11px] font-semibold uppercase tracking-[0.1em] ${
+                    activeLowerPanel === "ranges"
+                      ? "border-[#53677f] text-zinc-800"
+                      : "border-transparent text-zinc-400"
+                  }`}
+                >
+                  音域 / 警告 ({rangeViolations.length})
+                </button>
               </div>
-              <div className="font-mono text-[10px] text-zinc-400">OUTPUT · STEREO</div>
+              <div className="font-mono text-[10px] text-zinc-400">
+                {activeLowerPanel === "mixer" ? "OUTPUT · STEREO" : `${rangeRows.length} PARTS`}
+              </div>
             </div>
-            <div className="grid grid-cols-4 divide-x divide-zinc-200">
-              {parts.map((part) => {
-                const isMuted = mutedParts.includes(part.id);
-                return (
-                  <div key={part.id} className="px-4 py-3">
-                    <div className="mb-2 flex items-center justify-between">
-                      <div>
-                        <div className="text-xs font-medium text-zinc-800">{part.name}</div>
-                        <div className="mt-0.5 font-mono text-[9px] tabular-nums text-zinc-400">
-                          {part.range}
+            {activeLowerPanel === "mixer" ? (
+              <div className="grid min-h-0 flex-1 grid-cols-4 divide-x divide-zinc-200 overflow-auto">
+                {parts.map((part) => {
+                  const isMuted = mutedParts.includes(part.id);
+                  return (
+                    <div key={part.id} className="px-4 py-3">
+                      <div className="mb-2 flex items-center justify-between">
+                        <div>
+                          <div className="text-xs font-medium text-zinc-800">{part.name}</div>
+                          <div className="mt-0.5 font-mono text-[9px] tabular-nums text-zinc-400">
+                            {part.range}
+                          </div>
                         </div>
+                        <button
+                          type="button"
+                          aria-label={`${part.name}を${isMuted ? "ミュート解除" : "ミュート"}`}
+                          aria-pressed={isMuted}
+                          onClick={() => toggleMute(part.id)}
+                          className={`flex h-7 w-7 items-center justify-center border ${
+                            isMuted
+                              ? "border-[#53677f] bg-[#53677f] text-white"
+                              : "border-zinc-300 text-zinc-500 hover:bg-white"
+                          }`}
+                        >
+                          {isMuted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        aria-label={`${part.name}を${isMuted ? "ミュート解除" : "ミュート"}`}
-                        aria-pressed={isMuted}
-                        onClick={() => toggleMute(part.id)}
-                        className={`flex h-7 w-7 items-center justify-center border ${
-                          isMuted
-                            ? "border-[#53677f] bg-[#53677f] text-white"
-                            : "border-zinc-300 text-zinc-500 hover:bg-white"
-                        }`}
+                      <div className="flex items-center gap-2">
+                        <Minus size={11} className="shrink-0 text-zinc-400" />
+                        <input
+                          aria-label={`${part.name}音量`}
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={partVolumes[part.id]}
+                          onChange={(event) =>
+                            setPartVolumes((current) => ({
+                              ...current,
+                              [part.id]: Number(event.target.value),
+                            }))
+                          }
+                          className="h-1 w-full cursor-pointer accent-[#53677f]"
+                        />
+                        <Plus size={11} className="shrink-0 text-zinc-400" />
+                        <span className="w-7 text-right font-mono text-[10px] tabular-nums text-zinc-500">
+                          {partVolumes[part.id]}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="min-h-0 flex-1 overflow-auto">
+                <div className="px-4 py-2">
+                  {rangeRows.map((voice) => {
+                    const range = memberRanges[voice.id]
+                      ?? getDefaultMemberRange(voice.name, voice.id);
+                    return (
+                      <div
+                        key={voice.id}
+                        className="grid grid-cols-[minmax(90px,1fr)_minmax(78px,1fr)_82px_82px] items-center gap-x-2 border-b border-zinc-200 py-1"
                       >
-                        {isMuted ? <VolumeX size={13} /> : <Volume2 size={13} />}
-                      </button>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Minus size={11} className="shrink-0 text-zinc-400" />
-                      <input
-                        aria-label={`${part.name}音量`}
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={partVolumes[part.id]}
-                        onChange={(event) =>
-                          setPartVolumes((current) => ({
-                            ...current,
-                            [part.id]: Number(event.target.value),
-                          }))
-                        }
-                        className="h-1 w-full cursor-pointer accent-[#53677f]"
-                      />
-                      <Plus size={11} className="shrink-0 text-zinc-400" />
-                      <span className="w-7 text-right font-mono text-[10px] tabular-nums text-zinc-500">
-                        {partVolumes[part.id]}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                        <div className="min-w-0">
+                          <div className="truncate text-[11px] font-medium text-zinc-800">
+                            {voice.name}
+                          </div>
+                          <input
+                            aria-label={`${voice.name}メンバー名`}
+                            value={range.memberName}
+                            placeholder="メンバー名"
+                            onChange={(event) => {
+                              setMemberRanges((current) => ({
+                                ...current,
+                                [voice.id]: {
+                                  ...range,
+                                  memberName: event.target.value,
+                                },
+                              }));
+                              markDirty();
+                            }}
+                            className="mt-0.5 w-full border-0 bg-transparent p-0 text-[10px] text-zinc-500 placeholder:text-zinc-300 focus:outline-none"
+                          />
+                        </div>
+                        <span className="font-mono text-[9px] uppercase text-zinc-400">
+                          Min / Max
+                        </span>
+                        <select
+                          aria-label={`${voice.name}最低音`}
+                          value={range.minMidi}
+                          onChange={(event) => {
+                            const minMidi = Number(event.target.value);
+                            setMemberRanges((current) => ({
+                              ...current,
+                              [voice.id]: { ...range, minMidi },
+                            }));
+                            markDirty();
+                          }}
+                          className="h-7 border border-zinc-300 bg-white px-1 font-mono text-[10px] tabular-nums"
+                        >
+                          {Array.from({ length: 85 }, (_, index) => index + 24)
+                            .filter((midi) => midi <= range.maxMidi)
+                            .map((midi) => (
+                              <option key={midi} value={midi}>{midiToPitchName(midi)}</option>
+                            ))}
+                        </select>
+                        <select
+                          aria-label={`${voice.name}最高音`}
+                          value={range.maxMidi}
+                          onChange={(event) => {
+                            const maxMidi = Number(event.target.value);
+                            setMemberRanges((current) => ({
+                              ...current,
+                              [voice.id]: { ...range, maxMidi },
+                            }));
+                            markDirty();
+                          }}
+                          className="h-7 border border-zinc-300 bg-white px-1 font-mono text-[10px] tabular-nums"
+                        >
+                          {Array.from({ length: 85 }, (_, index) => index + 24)
+                            .filter((midi) => midi >= range.minMidi)
+                            .map((midi) => (
+                              <option key={midi} value={midi}>{midiToPitchName(midi)}</option>
+                            ))}
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div aria-live="polite" className="border-t border-zinc-200 px-4 py-2">
+                  {rangeViolations.length === 0 ? (
+                    <p className="font-mono text-[10px] tabular-nums text-emerald-700">
+                      全パート音域内（OK）
+                    </p>
+                  ) : (
+                    <ul className="space-y-1">
+                      {rangeViolations.map((violation, index) => {
+                        const limitLabel = violation.boundary === "upper"
+                          ? `上限${midiToPitchName(violation.boundaryMidi)}を${violation.exceedBy}半音超過`
+                          : `下限${midiToPitchName(violation.boundaryMidi)}を${violation.exceedBy}半音下回る`;
+                        return (
+                          <li
+                            key={`${violation.voiceId}-${violation.measure}-${violation.noteIndex}-${index}`}
+                            className="font-mono text-[10px] tabular-nums text-red-600"
+                          >
+                            {violation.voiceName} / {violation.measure}小節目: {violation.pitchName}
+                            （{limitLabel}）
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            )}
           </section>
           <footer className="flex min-h-8 shrink-0 items-center justify-between border-t border-zinc-200 bg-white px-5 text-[10px] text-zinc-400">
             <span>{statusMessage || "Ready"}</span>

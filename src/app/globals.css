@@ -51,6 +51,11 @@ select:focus-visible {
   stroke: #526a83 !important;
 }
 
+.score-paper .abcjs-range-warning {
+  fill: #ef4444 !important;
+  stroke: #ef4444 !important;
+}
+
 .score-paper .abcjs-cursor {
   stroke: #526a83;
   stroke-width: 2;
