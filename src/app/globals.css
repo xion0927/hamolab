@@ -1,0 +1,57 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  background: #f4f4f2;
+  color: #18181b;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  min-width: 760px;
+  font-family: Arial, "Noto Sans JP", sans-serif;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid #53677f;
+  outline-offset: 2px;
+}
+
+.score-paper svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+.score-paper .abcjs-note-playing {
+  fill: #526a83 !important;
+  stroke: #526a83 !important;
+}
+
+.score-paper .abcjs-cursor {
+  stroke: #526a83;
+  stroke-width: 2;
+}
