@@ -3,19 +3,39 @@
 import abcjs from "abcjs";
 import {
   CircleStop,
+  Check,
   Disc3,
   FileUp,
+  LoaderCircle,
   ListMusic,
   Minus,
   Music2,
+  Pencil,
   Play,
   Plus,
   Save,
+  Trash2,
+  Undo2,
   Volume2,
   VolumeX,
+  WandSparkles,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseMusicXml } from "@/lib/musicxml";
+import { parseMuseScoreArchive, parseMuseScoreXml } from "@/lib/musescore";
+import {
+  appendAbcMeasure,
+  arrangementModes,
+  arrangementPartNames,
+  countAbcMeasures,
+  extractVoiceMeasureRange,
+  generatedArrangementSchema,
+  mergeArrangementIntoAbc,
+  parseSections,
+  writeSectionMarkers,
+  type ArrangementSection,
+} from "@/lib/sections";
 import { sampleSong, songListSchema, songSchema, type Song } from "@/lib/song";
 import { getSupabaseClient } from "@/lib/supabase";
 import {
@@ -107,6 +127,68 @@ function writeLocalSong(song: Song): void {
   window.localStorage.setItem(storageKey, JSON.stringify(nextSongs));
 }
 
+function removeLocalSong(songId: string): void {
+  const stored = window.localStorage.getItem(storageKey);
+  if (!stored) return;
+
+  const parsed = songListSchema.safeParse(JSON.parse(stored));
+  if (!parsed.success) {
+    throw new Error("保存済み楽曲データを読み込めません。ローカル保存を確認してください。");
+  }
+  const remainingSongs = parsed.data.filter((song) => song.id !== songId);
+  if (remainingSongs.length > 0) {
+    window.localStorage.setItem(storageKey, JSON.stringify(remainingSongs));
+  } else {
+    window.localStorage.removeItem(storageKey);
+  }
+}
+
+interface PersistSongResult {
+  song: Song;
+  storageMode: StorageMode;
+}
+
+async function persistSong(
+  song: Song,
+  storageMode: StorageMode,
+  insertOnly = false,
+): Promise<PersistSongResult> {
+  const client = getSupabaseClient();
+  if (client && storageMode !== "local") {
+    const payload = {
+      id: song.id,
+      title: song.title,
+      bpm: song.bpm,
+      abc_content: song.abc_content,
+      member_ranges: song.member_ranges ?? {},
+      updated_at: song.updated_at ?? new Date().toISOString(),
+    };
+    const result = insertOnly
+      ? await client
+          .from("songs")
+          .insert(payload)
+          .select("id,title,bpm,abc_content,member_ranges,created_at,updated_at")
+          .single()
+      : await client
+          .from("songs")
+          .upsert(payload, { onConflict: "id" })
+          .select("id,title,bpm,abc_content,member_ranges,created_at,updated_at")
+          .single();
+
+    if (result.error && isMissingMemberRangesColumn(result.error)) {
+      writeLocalSong(song);
+      return { song, storageMode: "local" };
+    }
+    if (result.error) throw new Error(`Supabase 保存失敗: ${result.error.message}`);
+    const parsed = songSchema.safeParse(result.data);
+    if (!parsed.success) throw new Error("Supabase から不正な楽曲データが返されました。");
+    return { song: parsed.data, storageMode: "supabase" };
+  }
+
+  writeLocalSong(song);
+  return { song, storageMode: "local" };
+}
+
 function withTempo(abc: string, bpm: number): string {
   const tempoLine = `Q:1/4=${bpm}`;
   if (/^Q:.*$/m.test(abc)) return abc.replace(/^Q:.*$/m, tempoLine);
@@ -115,22 +197,31 @@ function withTempo(abc: string, bpm: number): string {
 
 export function Studio() {
   const scoreRef = useRef<HTMLDivElement>(null);
-  const musicXmlInputRef = useRef<HTMLInputElement>(null);
+  const scoreFileInputRef = useRef<HTMLInputElement>(null);
   const synthRef = useRef<abcjs.MidiBuffer | null>(null);
   const timingRef = useRef<abcjs.TimingCallbacks | null>(null);
+  const arrangementUndoRef = useRef<string | null>(null);
   const [songs, setSongs] = useState<Song[]>([sampleSong]);
   const [activeId, setActiveId] = useState(sampleSong.id);
   const [title, setTitle] = useState(sampleSong.title);
   const [bpm, setBpm] = useState(sampleSong.bpm);
   const [bpmText, setBpmText] = useState(String(sampleSong.bpm));
   const [abcContent, setAbcContent] = useState(sampleSong.abc_content);
+  const abcContentRef = useRef(abcContent);
+  const [activeSectionId, setActiveSectionId] = useState("section-1");
+  const [isGeneratingArrangement, setIsGeneratingArrangement] = useState(false);
+  const [canUndoArrangement, setCanUndoArrangement] = useState(false);
   const [memberRanges, setMemberRanges] = useState<Record<string, MemberRange>>(createDefaultRanges);
   const [saveState, setSaveState] = useState<SaveState>("dirty");
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoadingSongs, setIsLoadingSongs] = useState(true);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
+  const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
+  const [savingProjectNameId, setSavingProjectNameId] = useState<string | null>(null);
+  const [projectNameDraft, setProjectNameDraft] = useState("");
   const [storageMode, setStorageMode] = useState<StorageMode>("supabase");
   const [activeLowerPanel, setActiveLowerPanel] = useState<"mixer" | "ranges">("mixer");
-  const [isDraggingMusicXml, setIsDraggingMusicXml] = useState(false);
+  const [isDraggingScoreFile, setIsDraggingScoreFile] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const [renderError, setRenderError] = useState("");
   const [partVolumes, setPartVolumes] = useState<Record<PartId, number>>({
@@ -141,11 +232,17 @@ export function Studio() {
   });
   const [mutedParts, setMutedParts] = useState<PartId[]>([]);
   const abcVoices = useMemo(() => getAbcVoices(abcContent), [abcContent]);
+  const sections = useMemo(() => parseSections(abcContent), [abcContent]);
+  const activeSection = sections.find((section) => section.id === activeSectionId) ?? sections[0];
   const rangeRows = useMemo(() => buildRangeRows(abcVoices), [abcVoices]);
   const rangeViolations = useMemo(
     () => findRangeViolations(abcContent, memberRanges),
     [abcContent, memberRanges],
   );
+
+  useEffect(() => {
+    abcContentRef.current = abcContent;
+  }, [abcContent]);
 
   const stopPlayback = useCallback(() => {
     timingRef.current?.stop();
@@ -256,49 +353,320 @@ export function Studio() {
 
   const markDirty = () => setSaveState("dirty");
 
+  const undoArrangement = () => {
+    const previousAbc = arrangementUndoRef.current;
+    if (!previousAbc) return;
+    arrangementUndoRef.current = null;
+    setCanUndoArrangement(false);
+    setAbcContent(previousAbc);
+    setRenderError("");
+    setSaveState("dirty");
+    setStatusMessage("編曲前の状態に戻しました。");
+  };
+
+  const updateSection = (
+    sectionId: string,
+    patch: Partial<Pick<ArrangementSection, "name" | "startMeasure" | "endMeasure" | "mode" | "parts">>,
+  ) => {
+    const updated = sections.map((section) =>
+      section.id === sectionId ? { ...section, ...patch } : section,
+    );
+    setAbcContent(writeSectionMarkers(abcContent, updated));
+    markDirty();
+  };
+
+  const addOrSplitSection = () => {
+    if (!activeSection) return;
+    let updated = [...sections];
+    let newIndex = sections.findIndex((section) => section.id === activeSection.id) + 1;
+    if (activeSection.endMeasure - activeSection.startMeasure >= 1) {
+      const midpoint = Math.floor((activeSection.startMeasure + activeSection.endMeasure) / 2);
+      updated = updated.flatMap((section) => section.id === activeSection.id
+        ? [
+            { ...section, endMeasure: midpoint },
+            {
+              ...section,
+              id: "",
+              name: `${section.name} 2`,
+              startMeasure: midpoint + 1,
+            },
+          ]
+        : [section]);
+    } else {
+      const extendedAbc = appendAbcMeasure(abcContent);
+      const nextMeasure = countAbcMeasures(extendedAbc);
+      newIndex = updated.length;
+      updated.push({
+        ...activeSection,
+        id: "",
+        name: `Section ${sections.length + 1}`,
+        startMeasure: nextMeasure,
+        endMeasure: nextMeasure,
+      });
+      setAbcContent(extendedAbc);
+    }
+    updated = updated.map((section, index) => ({ ...section, id: `section-${index + 1}` }));
+    setActiveSectionId(`section-${newIndex + 1}`);
+    setAbcContent((current) => writeSectionMarkers(current, updated));
+    markDirty();
+  };
+
+  const generateArrangement = async (section: ArrangementSection) => {
+    if (section.parts.length === 0) {
+      setStatusMessage("編曲するパートを1つ以上選択してください。");
+      return;
+    }
+    const sourceAbc = abcContent;
+    const leadVoice = abcVoices.find((voice) => /\b(lead|melody)\b/i.test(`${voice.name} ${voice.id}`))
+      ?? abcVoices[0];
+    if (!leadVoice) {
+      setStatusMessage("Lead の ABC ボイスが見つかりません。");
+      return;
+    }
+    let leadAbc: string;
+    try {
+      leadAbc = extractVoiceMeasureRange(
+        sourceAbc,
+        leadVoice.name,
+        section.startMeasure,
+        section.endMeasure,
+      );
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : "Lead の小節を取得できません。");
+      return;
+    }
+
+    const targetParts = section.parts.map((name) => {
+      const voice = abcVoices.find((candidate) =>
+        candidate.name.toLowerCase() === name.toLowerCase()
+          || candidate.id.toLowerCase() === name.toLowerCase()
+          || presetForVoice(candidate) === name,
+      );
+      const range = memberRanges[voice?.id ?? name]
+        ?? memberRanges[voice?.name ?? name]
+        ?? getDefaultMemberRange(name, voice?.id);
+      return {
+        name,
+        minNote: midiToPitchName(range.minMidi),
+        maxNote: midiToPitchName(range.maxMidi),
+      };
+    });
+
+    const meter = /^M:\s*([^\s]+)/m.exec(sourceAbc)?.[1] ?? "4/4";
+    const noteLength = /^L:\s*(\d+\s*\/\s*\d+)/m.exec(sourceAbc)?.[1]?.replace(/\s/g, "") ?? "1/8";
+    const key = /^K:\s*([^\s]+)/m.exec(sourceAbc)?.[1] ?? "C";
+    setIsGeneratingArrangement(true);
+    setStatusMessage(`${section.name} のアカペラ編曲を生成中…`);
+    try {
+      const response = await fetch("/api/arrange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          leadAbc,
+          timeSignature: meter,
+          noteLength,
+          keySignature: key,
+          bpm,
+          mode: section.mode,
+          measureCount: section.endMeasure - section.startMeasure + 1,
+          parts: targetParts,
+        }),
+      });
+      const responseBody: unknown = await response.json();
+      if (!response.ok) {
+        const errorMessage = typeof responseBody === "object"
+          && responseBody !== null
+          && "error" in responseBody
+          && typeof responseBody.error === "string"
+          ? responseBody.error
+          : "AI編曲に失敗しました。";
+        const errorDetails = typeof responseBody === "object"
+          && responseBody !== null
+          && "details" in responseBody
+          && typeof responseBody.details === "string"
+          ? ` ${responseBody.details.slice(0, 240)}`
+          : "";
+        throw new Error(`${errorMessage}${errorDetails}`);
+      }
+      const parsedArrangement = generatedArrangementSchema.safeParse(responseBody);
+      if (!parsedArrangement.success) {
+        throw new Error("AI編曲の応答形式が正しくありません。");
+      }
+      if (abcContentRef.current !== sourceAbc) {
+        throw new Error("生成中に楽譜が変更されたため、結果を反映しませんでした。");
+      }
+      const mergedAbc = mergeArrangementIntoAbc(sourceAbc, section, parsedArrangement.data);
+      arrangementUndoRef.current = sourceAbc;
+      setCanUndoArrangement(true);
+      setAbcContent(writeSectionMarkers(mergedAbc, sections));
+      setRenderError("");
+      setActiveLowerPanel("ranges");
+      setSaveState("dirty");
+      setStatusMessage(`${section.name} の編曲を反映しました。音域警告を確認してください。`);
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : "AI編曲に失敗しました。");
+    } finally {
+      setIsGeneratingArrangement(false);
+    }
+  };
+
   const selectSong = (song: Song) => {
     stopPlayback();
+    arrangementUndoRef.current = null;
+    setCanUndoArrangement(false);
     setRenderError("");
     setActiveId(song.id);
     setTitle(song.title);
     setBpm(song.bpm);
     setBpmText(String(song.bpm));
     setAbcContent(song.abc_content);
+    setActiveSectionId("section-1");
     setMemberRanges(song.member_ranges ?? createDefaultRanges());
     setSaveState("saved");
     setStatusMessage("");
   };
 
-  const createSong = () => {
-    stopPlayback();
-    setRenderError("");
-    setActiveId("new");
-    setTitle("Untitled Arrangement");
-    setBpm(120);
-    setBpmText("120");
-    setAbcContent(sampleSong.abc_content);
-    setMemberRanges(createDefaultRanges());
-    setSaveState("dirty");
+  const createSong = async () => {
+    setSaveState("saving");
+    setStatusMessage("プロジェクトを作成中…");
+    const now = new Date().toISOString();
+    const candidate: Song = {
+      id: crypto.randomUUID(),
+      title: "Untitled Arrangement",
+      bpm: 120,
+      abc_content: sampleSong.abc_content.replace(/^T:.*$/m, "T:Untitled Arrangement"),
+      member_ranges: createDefaultRanges(),
+      updated_at: now,
+    };
+
+    try {
+      const result = await persistSong(candidate, storageMode, true);
+      setStorageMode(result.storageMode);
+      setSongs((current) => [
+        result.song,
+        ...current.filter((song) => song.id !== result.song.id),
+      ]);
+      stopPlayback();
+      arrangementUndoRef.current = null;
+      setCanUndoArrangement(false);
+      setRenderError("");
+      setActiveId(result.song.id);
+      setTitle(result.song.title);
+      setBpm(result.song.bpm);
+      setBpmText(String(result.song.bpm));
+      setAbcContent(result.song.abc_content);
+      setActiveSectionId("section-1");
+      setMemberRanges(result.song.member_ranges ?? createDefaultRanges());
+      setSaveState("saved");
+      setStatusMessage(
+        result.storageMode === "local"
+          ? "ローカルに新しいプロジェクトを追加しました"
+          : "新しいプロジェクトを作成しました",
+      );
+    } catch (error) {
+      setSaveState("error");
+      setStatusMessage(error instanceof Error ? error.message : "プロジェクトの作成に失敗しました。");
+    }
   };
 
-  const importMusicXml = async (file: File) => {
-    if (!/\.musicxml$|\.xml$/i.test(file.name)) {
-      setStatusMessage("MusicXML ファイル（.musicxml / .xml）を選択してください。");
+  const removeProject = async (song: Song) => {
+    if (song.id === sampleSong.id) return;
+    if (!window.confirm(`「${song.title}」を削除しますか？この操作は取り消せません。`)) return;
+
+    setDeletingProjectId(song.id);
+    setStatusMessage("プロジェクトを削除中…");
+    try {
+      const client = getSupabaseClient();
+      if (client && storageMode !== "local") {
+        const { error } = await client.from("songs").delete().eq("id", song.id);
+        if (error) throw new Error(`Supabase 削除失敗: ${error.message}`);
+      } else {
+        removeLocalSong(song.id);
+      }
+
+      const remainingSongs = songs.filter((existing) => existing.id !== song.id);
+      const visibleSongs = remainingSongs.length > 0 ? remainingSongs : [sampleSong];
+      setSongs(visibleSongs);
+      if (activeId === song.id) {
+        const nextSong = visibleSongs[0];
+        if (nextSong) selectSong(nextSong);
+      }
+      setStatusMessage("プロジェクトを削除しました");
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : "プロジェクトの削除に失敗しました。");
+    } finally {
+      setDeletingProjectId(null);
+    }
+  };
+
+  const beginProjectRename = (song: Song) => {
+    setRenamingProjectId(song.id);
+    setProjectNameDraft(song.title);
+  };
+
+  const saveProjectName = async (song: Song) => {
+    const newTitle = projectNameDraft.trim();
+    if (!newTitle) {
+      setStatusMessage("プロジェクト名を入力してください。");
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
-      setStatusMessage("MusicXML ファイルは10MB以下にしてください。");
+    if (newTitle === song.title) {
+      setRenamingProjectId(null);
+      setStatusMessage("");
+      return;
+    }
+
+    setSavingProjectNameId(song.id);
+    setStatusMessage("プロジェクト名を保存中…");
+    try {
+      const result = await persistSong(
+        { ...song, title: newTitle, updated_at: new Date().toISOString() },
+        storageMode,
+      );
+      setStorageMode(result.storageMode);
+      setSongs((current) =>
+        current.map((existing) => existing.id === song.id ? result.song : existing),
+      );
+      if (activeId === song.id) setTitle(result.song.title);
+      setRenamingProjectId(null);
+      setStatusMessage("プロジェクト名を変更しました");
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : "プロジェクト名の変更に失敗しました。");
+    } finally {
+      setSavingProjectNameId(null);
+    }
+  };
+
+  const importScoreFile = async (file: File) => {
+    const fileName = file.name.toLowerCase();
+    const isMscz = fileName.endsWith(".mscz");
+    const isMscx = fileName.endsWith(".mscx");
+    const isMusicXml = fileName.endsWith(".musicxml") || fileName.endsWith(".xml");
+    if (!isMscz && !isMscx && !isMusicXml) {
+      setStatusMessage("MSCZ / MSCX または MusicXML ファイルを選択してください。");
+      return;
+    }
+    const maxFileSize = isMscz ? 50 * 1024 * 1024 : isMscx ? 25 * 1024 * 1024 : 10 * 1024 * 1024;
+    if (file.size > maxFileSize) {
+      setStatusMessage(`ファイルサイズは${Math.round(maxFileSize / (1024 * 1024))}MB以下にしてください。`);
       return;
     }
 
     try {
-      const imported = parseMusicXml(await file.text());
+      const imported = isMscz
+        ? await parseMuseScoreArchive(new Uint8Array(await file.arrayBuffer()))
+        : isMscx
+          ? parseMuseScoreXml(await file.text())
+          : parseMusicXml(await file.text());
       stopPlayback();
+      arrangementUndoRef.current = null;
+      setCanUndoArrangement(false);
       setActiveId("new");
       setTitle(imported.title);
       setBpm(imported.bpm);
       setBpmText(String(imported.bpm));
       setAbcContent(imported.abcContent);
+      setActiveSectionId("section-1");
       setMemberRanges(createDefaultRanges());
       setRenderError("");
       setSaveState("dirty");
@@ -307,15 +675,15 @@ export function Studio() {
         `${file.name} を読み込みました · ${imported.voices.length}パート / ${imported.timeSignature} / ${imported.keySignature}`,
       );
     } catch (error) {
-      setStatusMessage(error instanceof Error ? error.message : "MusicXML の読み込みに失敗しました。");
+      setStatusMessage(error instanceof Error ? error.message : "楽譜ファイルの読み込みに失敗しました。");
     } finally {
-      if (musicXmlInputRef.current) musicXmlInputRef.current.value = "";
+      if (scoreFileInputRef.current) scoreFileInputRef.current.value = "";
     }
   };
 
-  const handleMusicXmlFiles = (files: FileList | null) => {
+  const handleScoreFiles = (files: FileList | null) => {
     const file = files?.[0];
-    if (file) void importMusicXml(file);
+    if (file) void importScoreFile(file);
   };
 
   const saveSong = async () => {
@@ -332,38 +700,9 @@ export function Studio() {
     };
 
     try {
-      const client = getSupabaseClient();
-      let savedSong = candidate;
-      if (client && storageMode !== "local") {
-        const { data, error } = await client
-          .from("songs")
-          .upsert(
-            {
-              id: candidate.id,
-              title: candidate.title,
-              bpm: candidate.bpm,
-              abc_content: candidate.abc_content,
-              member_ranges: candidate.member_ranges ?? {},
-              updated_at: now,
-            },
-            { onConflict: "id" },
-          )
-          .select("id,title,bpm,abc_content,member_ranges,created_at,updated_at")
-          .single();
-        if (error && isMissingMemberRangesColumn(error)) {
-          writeLocalSong(candidate);
-          setStorageMode("local");
-          setStatusMessage("member_ranges 未適用のため、このブラウザーに保存しました");
-        } else {
-          if (error) throw new Error(`Supabase 保存失敗: ${error.message}`);
-          const parsed = songSchema.safeParse(data);
-          if (!parsed.success) throw new Error("Supabase から不正な楽曲データが返されました。");
-          savedSong = parsed.data;
-        }
-      } else {
-        writeLocalSong(candidate);
-        setStatusMessage("このブラウザに保存しました");
-      }
+      const result = await persistSong(candidate, storageMode);
+      const savedSong = result.song;
+      setStorageMode(result.storageMode);
 
       setSongs((current) => [
         savedSong,
@@ -372,6 +711,7 @@ export function Studio() {
       setActiveId(savedSong.id);
       setTitle(savedSong.title);
       setSaveState("saved");
+      if (result.storageMode === "local") setStatusMessage("このブラウザに保存しました");
     } catch (error) {
       setSaveState("error");
       setStatusMessage(error instanceof Error ? error.message : "保存に失敗しました。");
@@ -445,7 +785,7 @@ export function Studio() {
         <div className="flex w-[180px] shrink-0 items-center gap-2 font-mono text-sm font-semibold tracking-tight">
           <Disc3 size={17} strokeWidth={1.7} />
           <span>HamoLab</span>
-          <span className="text-[10px] font-normal text-zinc-400">STUDIO 09</span>
+          <span className="text-[10px] font-normal text-zinc-400">STUDIO 11</span>
         </div>
         <div className="flex min-w-0 flex-1 items-center gap-3">
           <input
@@ -497,7 +837,13 @@ export function Studio() {
           <button
             type="button"
             onClick={() => void saveSong()}
-            disabled={isLoadingSongs || saveState === "saving"}
+            disabled={
+              isLoadingSongs
+              || saveState === "saving"
+              || savingProjectNameId !== null
+              || renamingProjectId !== null
+              || deletingProjectId !== null
+            }
             className="flex h-8 items-center gap-1.5 bg-[#303f50] px-3 text-xs text-white hover:bg-[#263342] disabled:opacity-50"
           >
             <Save size={13} />
@@ -511,18 +857,18 @@ export function Studio() {
           className="relative flex w-[380px] shrink-0 flex-col border-r border-zinc-200 bg-[#fafaf9]"
           onDragOver={(event) => {
             event.preventDefault();
-            setIsDraggingMusicXml(true);
+            setIsDraggingScoreFile(true);
           }}
-          onDragLeave={() => setIsDraggingMusicXml(false)}
+          onDragLeave={() => setIsDraggingScoreFile(false)}
           onDrop={(event) => {
             event.preventDefault();
-            setIsDraggingMusicXml(false);
-            handleMusicXmlFiles(event.dataTransfer.files);
+            setIsDraggingScoreFile(false);
+            handleScoreFiles(event.dataTransfer.files);
           }}
         >
-          {isDraggingMusicXml && (
+          {isDraggingScoreFile && (
             <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center border border-dashed border-[#53677f] bg-white/95 font-mono text-xs text-[#53677f]">
-              Drop MusicXML file to import
+              Drop MSCZ, MSCX or MusicXML file to import
             </div>
           )}
           <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-200 px-4">
@@ -533,35 +879,280 @@ export function Studio() {
             <button
               type="button"
               onClick={createSong}
+              disabled={
+                isLoadingSongs
+                || saveState === "saving"
+                || deletingProjectId !== null
+                || savingProjectNameId !== null
+                || renamingProjectId !== null
+              }
               aria-label="新しい楽曲"
               title="新しい楽曲"
-              className="flex h-7 w-7 items-center justify-center border border-zinc-300 text-zinc-600 hover:bg-white"
+              className="flex h-7 w-7 items-center justify-center border border-zinc-300 text-zinc-600 hover:bg-white disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Plus size={15} />
             </button>
           </div>
           <div className="max-h-36 shrink-0 overflow-auto border-b border-zinc-200 py-1">
             {songs.map((song) => (
-              <button
-                type="button"
+              <div
                 key={song.id}
-                onClick={() => selectSong(song)}
-                className={`flex w-full items-center justify-between px-4 py-2 text-left text-xs ${
+                className={`group flex items-center border-l-2 ${
                   activeId === song.id
-                    ? "border-l-2 border-[#53677f] bg-white text-zinc-900"
-                    : "border-l-2 border-transparent text-zinc-500 hover:bg-white"
+                    ? "border-[#53677f] bg-white text-zinc-900"
+                    : "border-transparent text-zinc-500 hover:bg-white"
                 }`}
               >
-                <span className="truncate">{song.title}</span>
-                <span className="ml-3 shrink-0 font-mono text-[10px] tabular-nums text-zinc-400">
-                  {song.bpm}
-                </span>
-              </button>
+                {renamingProjectId === song.id ? (
+                  <div className="flex min-w-0 flex-1 items-center gap-1 py-1 pl-2 pr-1">
+                    <input
+                      autoFocus
+                      aria-label={`プロジェクト名: ${song.title}`}
+                      value={projectNameDraft}
+                      disabled={savingProjectNameId === song.id}
+                      onChange={(event) => setProjectNameDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void saveProjectName(song);
+                        if (event.key === "Escape") {
+                          setRenamingProjectId(null);
+                          setStatusMessage("");
+                        }
+                      }}
+                      className="h-7 min-w-0 flex-1 border border-zinc-300 bg-white px-2 text-xs text-zinc-800 outline-none focus:border-[#53677f]"
+                    />
+                    <button
+                      type="button"
+                      aria-label="プロジェクト名を保存"
+                      title="名前を保存"
+                      disabled={savingProjectNameId !== null}
+                      onClick={() => void saveProjectName(song)}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+                    >
+                      {savingProjectNameId === song.id
+                        ? <LoaderCircle size={13} className="animate-spin" />
+                        : <Check size={14} />}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="名前変更をキャンセル"
+                      title="キャンセル"
+                      disabled={savingProjectNameId !== null}
+                      onClick={() => {
+                        setRenamingProjectId(null);
+                        setStatusMessage("");
+                      }}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 disabled:opacity-50"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => selectSong(song)}
+                      disabled={renamingProjectId !== null || savingProjectNameId !== null}
+                      className="flex min-w-0 flex-1 items-center justify-between py-2 pl-3 pr-2 text-left text-xs"
+                    >
+                      <span className="truncate">{song.title}</span>
+                      <span className="ml-3 shrink-0 font-mono text-[10px] tabular-nums text-zinc-400">
+                        {song.bpm}
+                      </span>
+                    </button>
+                    {song.id !== sampleSong.id && (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={`プロジェクト名を変更: ${song.title}`}
+                          title="プロジェクト名を変更"
+                          disabled={
+                            isLoadingSongs
+                            || savingProjectNameId !== null
+                            || renamingProjectId !== null
+                            || deletingProjectId !== null
+                            || saveState === "saving"
+                          }
+                          onClick={() => beginProjectRename(song)}
+                          className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center text-zinc-400 opacity-0 hover:bg-zinc-100 hover:text-zinc-700 focus:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <Pencil size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`プロジェクトを削除: ${song.title}`}
+                          title="プロジェクトを削除"
+                          disabled={
+                            isLoadingSongs
+                            || deletingProjectId !== null
+                            || savingProjectNameId !== null
+                            || renamingProjectId !== null
+                            || saveState === "saving"
+                          }
+                          onClick={() => void removeProject(song)}
+                          className="mr-2 flex h-6 w-6 shrink-0 items-center justify-center text-zinc-400 opacity-0 hover:bg-red-50 hover:text-red-600 focus:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {deletingProjectId === song.id
+                            ? <LoaderCircle size={13} className="animate-spin" />
+                            : <Trash2 size={13} />}
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
             ))}
             {isLoadingSongs && (
               <p className="px-4 py-2 font-mono text-[10px] text-zinc-400">読み込み中…</p>
             )}
           </div>
+
+          <section className="shrink-0 border-b border-zinc-200 bg-white">
+            <div className="flex h-9 items-center justify-between border-b border-zinc-200 px-3">
+              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-zinc-600">
+                Sections / Arrange
+              </div>
+              <button
+                type="button"
+                aria-label="セクション追加または分割"
+                title="選択範囲を分割、または小節を追加"
+                onClick={addOrSplitSection}
+                className="flex h-6 items-center gap-1 border border-zinc-300 px-1.5 text-[10px] text-zinc-600 hover:bg-zinc-50"
+              >
+                <Plus size={12} />
+                追加 / 分割
+              </button>
+            </div>
+            <div className="max-h-56 overflow-auto">
+              {sections.map((section) => (
+                <div
+                  key={section.id}
+                  className={`border-b border-zinc-100 px-3 py-2 ${
+                    activeSection?.id === section.id ? "bg-[#f7f8f9]" : ""
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveSectionId(section.id)}
+                    className="mb-1 flex w-full items-center justify-between text-left"
+                  >
+                    <span className="truncate text-[10px] font-semibold text-zinc-700">
+                      {section.name}
+                    </span>
+                    <span className="ml-2 shrink-0 font-mono text-[9px] tabular-nums text-zinc-400">
+                      {section.startMeasure}–{section.endMeasure}
+                    </span>
+                  </button>
+                  {activeSection?.id === section.id && (
+                    <div className="space-y-1.5">
+                      <div className="grid grid-cols-[minmax(0,1fr)_52px_52px] items-center gap-1">
+                        <input
+                          aria-label={`${section.name} セクション名`}
+                          value={section.name}
+                          onChange={(event) => updateSection(section.id, { name: event.target.value })}
+                          className="h-6 min-w-0 border border-zinc-300 bg-white px-1.5 text-[10px]"
+                        />
+                        <input
+                          aria-label={`${section.name} 開始小節`}
+                          type="number"
+                          min={1}
+                          max={countAbcMeasures(abcContent)}
+                          value={section.startMeasure}
+                          onChange={(event) => {
+                            const value = Number(event.target.value);
+                            if (
+                              Number.isInteger(value)
+                              && value >= 1
+                              && value <= countAbcMeasures(abcContent)
+                            ) {
+                              updateSection(section.id, {
+                                startMeasure: Math.min(value, section.endMeasure),
+                              });
+                            }
+                          }}
+                          className="h-6 w-full border border-zinc-300 bg-white px-1 text-right font-mono text-[10px] tabular-nums"
+                        />
+                        <input
+                          aria-label={`${section.name} 終了小節`}
+                          type="number"
+                          min={section.startMeasure}
+                          max={countAbcMeasures(abcContent)}
+                          value={section.endMeasure}
+                          onChange={(event) => {
+                            const value = Number(event.target.value);
+                            if (
+                              Number.isInteger(value)
+                              && value >= section.startMeasure
+                              && value <= countAbcMeasures(abcContent)
+                            ) {
+                              updateSection(section.id, { endMeasure: value });
+                            }
+                          }}
+                          className="h-6 w-full border border-zinc-300 bg-white px-1 text-right font-mono text-[10px] tabular-nums"
+                        />
+                      </div>
+                      <select
+                        aria-label={`${section.name} アレンジモード`}
+                        value={section.mode}
+                        onChange={(event) => {
+                          const mode = arrangementModes.find((item) => item === event.target.value);
+                          if (mode) updateSection(section.id, { mode });
+                        }}
+                        className="h-6 w-full border border-zinc-300 bg-white px-1 text-[10px]"
+                      >
+                        <option value="pad">pad · 白玉パッド</option>
+                        <option value="rhythmic">rhythmic · リズミカル刻み</option>
+                        <option value="homophonic">homophonic · 字ハモ</option>
+                      </select>
+                      <div className="flex items-center gap-2">
+                        {arrangementPartNames.map((part) => (
+                          <label key={part} className="flex items-center gap-1 text-[9px] text-zinc-600">
+                            <input
+                              type="checkbox"
+                              checked={section.parts.includes(part)}
+                              onChange={(event) => {
+                                const nextParts = event.target.checked
+                                  ? [...section.parts, part]
+                                  : section.parts.filter((name) => name !== part);
+                                updateSection(section.id, {
+                                  parts: arrangementPartNames.filter((name) => nextParts.includes(name)),
+                                });
+                              }}
+                              className="h-3 w-3 accent-[#53677f]"
+                            />
+                            {part}
+                          </label>
+                        ))}
+                      </div>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          disabled={isGeneratingArrangement || section.parts.length === 0}
+                          onClick={() => void generateArrangement(section)}
+                          className="flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 bg-[#303f50] text-[10px] text-white hover:bg-[#263342] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {isGeneratingArrangement
+                            ? <LoaderCircle size={12} className="animate-spin" />
+                            : <WandSparkles size={12} />}
+                          {isGeneratingArrangement ? "編曲を生成中…" : "AI編曲を生成"}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="直前の状態に戻す"
+                          title="AI編曲を実行する直前の状態に戻す"
+                          disabled={!canUndoArrangement || isGeneratingArrangement}
+                          onClick={undoArrangement}
+                          className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap border border-zinc-300 px-2 text-[9px] text-zinc-600 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <Undo2 size={12} />
+                          直前の状態に戻す
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
 
           <div className="flex h-11 shrink-0 items-center justify-between px-4">
             <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-600">
@@ -572,18 +1163,19 @@ export function Studio() {
               <span className="font-mono text-[10px] text-zinc-400">UTF-8</span>
               <button
                 type="button"
-                onClick={() => musicXmlInputRef.current?.click()}
+                onClick={() => scoreFileInputRef.current?.click()}
                 className="flex h-7 items-center gap-1 border border-zinc-300 px-2 text-[10px] text-zinc-600 hover:bg-white"
+                title="MSCZ / MSCX / MusicXML"
               >
                 <FileUp size={12} />
-                MusicXML読込
+                MuseScore / XML読込
               </button>
               <input
-                ref={musicXmlInputRef}
+                ref={scoreFileInputRef}
                 type="file"
-                accept=".musicxml,.xml,application/xml,text/xml"
+                accept=".mscz,.mscx,.musicxml,.xml,application/xml,text/xml"
                 className="hidden"
-                onChange={(event) => handleMusicXmlFiles(event.currentTarget.files)}
+                onChange={(event) => handleScoreFiles(event.currentTarget.files)}
               />
             </div>
           </div>
@@ -818,7 +1410,7 @@ export function Studio() {
           </section>
           <footer className="flex min-h-8 shrink-0 items-center justify-between border-t border-zinc-200 bg-white px-5 text-[10px] text-zinc-400">
             <span>{statusMessage || "Ready"}</span>
-            <span className="font-mono tabular-nums">HamoLab · 09</span>
+            <span className="font-mono tabular-nums">HamoLab · 11</span>
           </footer>
         </section>
       </div>

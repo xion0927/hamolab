@@ -199,18 +199,28 @@ export function parseAbcNotes(abc: string): AbcNote[] {
       accidentalStates.forEach((state) => state.clear());
       continue;
     }
-    if (/^(?:X|T|C|M|L|Q|P|W|N|R|I|U|H|O|Z|%%):/.test(trimmed)) continue;
+    if (/^(?:X|T|C|M|L|Q|P|W|w|N|R|I|U|H|O|Z|%%):/.test(trimmed)) continue;
 
     const body = line.split("%", 1)[0] ?? "";
     let position = 0;
     let pendingAccidental = "";
     let pendingNoteIndex: number | undefined;
     let inChord = false;
+    let inQuote = false;
     let chordNotes: Array<{ letter: string; accidental: string; octave: string }> = [];
     let inDecoration = false;
 
     while (position < body.length) {
       const character = body[position] ?? "";
+      if (character === '"' && !inChord) {
+        inQuote = !inQuote;
+        position += 1;
+        continue;
+      }
+      if (inQuote) {
+        position += 1;
+        continue;
+      }
       if (character === "!" || character === "+") {
         inDecoration = !inDecoration;
         position += 1;
