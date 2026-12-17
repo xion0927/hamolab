@@ -27,13 +27,7 @@ L:1/4
 Q:1/4=120
 K:C
 V:lead name="Lead" clef=treble
-E G A G | E D C2 |
-V:chorus1 name="Chorus 1" clef=treble
-C E F E | C B, C2 |
-V:chorus2 name="Chorus 2" clef=treble
-G, C D C | G, G, E2 |
-V:bass name="Bass" clef=bass
-C,2 G,2 | A,2 G,2 |`;
+E G A G | E D C2 |`;
 
 export const sampleSong: Song = {
   id: "sample",

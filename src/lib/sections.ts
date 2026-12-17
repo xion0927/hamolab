@@ -16,14 +16,15 @@ export interface ArrangementSection {
 }
 
 export interface GeneratedArrangement {
-  chords: Array<{ measure: number; chord: string }>;
+  chords: Array<{ measure: number; chord: string; secondaryChord?: string }>;
   parts: Array<{ name: ArrangementPartName; abc: string }>;
 }
 
 export const generatedArrangementSchema = z.object({
   chords: z.array(z.object({
     measure: z.number().int().min(1),
-    chord: z.string().regex(/^(?:[A-G](?:#|b)?(?:m|maj|min|dim|aug|sus|add)?\d*(?:\/[A-G](?:#|b)?)?|N\.C\.)$/),
+    chord: z.string().regex(/^[A-G](?:#|b)?[A-Za-z0-9+#b/()-]{0,16}$/),
+    secondaryChord: z.string().regex(/^[A-G](?:#|b)?[A-Za-z0-9+#b/()-]{0,16}$/).optional(),
   }).strict()).max(64),
   parts: z.array(z.object({
     name: z.enum(arrangementPartNames),
@@ -475,7 +476,10 @@ function addChordLabels(
     const absoluteMeasure = section.startMeasure + item.measure - 1;
     if (absoluteMeasure < section.startMeasure || absoluteMeasure > section.endMeasure) continue;
     const index = absoluteMeasure - 1;
-    const chordLabel = `"${item.chord.replace(/["\\]/g, "")}"`;
+    const chordLabel = [item.chord, item.secondaryChord]
+      .filter((chord): chord is string => Boolean(chord))
+      .map((chord) => `"${chord.replace(/["\\]/g, "")}"`)
+      .join(" ");
     const measure = nextMeasures[index] ?? "";
     nextMeasures[index] = measure.replace(/^(\s*(?:\|:)?\s*)/, `$1${chordLabel} `);
   }

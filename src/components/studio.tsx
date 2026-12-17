@@ -47,12 +47,17 @@ import {
   type AbcVoice,
   type MemberRange,
 } from "@/lib/vocalRange";
+import {
+  voiceChordProgression,
+  type ArrangementBlueprintMeasure,
+} from "@/lib/voicingEngine";
 
 const storageKey = "hamolab.songs.v1";
 const parts = [
   { id: "lead", name: "Lead", range: "C4 — G5" },
-  { id: "chorus1", name: "Chorus 1", range: "G3 — D5" },
-  { id: "chorus2", name: "Chorus 2", range: "C3 — A4" },
+  { id: "top", name: "C1 / Top", range: "G3 — G5" },
+  { id: "second", name: "C2 / 2nd", range: "E3 — E5" },
+  { id: "third", name: "C3 / 3rd", range: "C3 — C5" },
   { id: "bass", name: "Bass", range: "C2 — E4" },
 ] as const;
 
@@ -209,6 +214,7 @@ export function Studio() {
   const [abcContent, setAbcContent] = useState(sampleSong.abc_content);
   const abcContentRef = useRef(abcContent);
   const [activeSectionId, setActiveSectionId] = useState("section-1");
+  const [chordPlansBySection, setChordPlansBySection] = useState<Record<string, string[]>>({});
   const [isGeneratingArrangement, setIsGeneratingArrangement] = useState(false);
   const [canUndoArrangement, setCanUndoArrangement] = useState(false);
   const [memberRanges, setMemberRanges] = useState<Record<string, MemberRange>>(createDefaultRanges);
@@ -226,12 +232,24 @@ export function Studio() {
   const [renderError, setRenderError] = useState("");
   const [partVolumes, setPartVolumes] = useState<Record<PartId, number>>({
     lead: 82,
-    chorus1: 68,
-    chorus2: 62,
+    top: 68,
+    second: 62,
+    third: 58,
     bass: 76,
   });
   const [mutedParts, setMutedParts] = useState<PartId[]>([]);
   const abcVoices = useMemo(() => getAbcVoices(abcContent), [abcContent]);
+  const visibleMixerParts = useMemo(
+    () => parts.filter((part) => abcVoices.some((voice) => {
+      const identity = `${voice.name} ${voice.id}`.toLowerCase();
+      if (part.id === "lead") return /\b(lead|melody)\b/.test(identity);
+      if (part.id === "top") return /\b(top|soprano|c1|chorus\s*1)\b/.test(identity);
+      if (part.id === "second") return /\b(2nd|second|alto|c2|chorus\s*2)\b/.test(identity);
+      if (part.id === "third") return /\b(3rd|third|baritone|c3|chorus\s*3)\b/.test(identity);
+      return /\bbass\b/.test(identity);
+    })),
+    [abcVoices],
+  );
   const sections = useMemo(() => parseSections(abcContent), [abcContent]);
   const activeSection = sections.find((section) => section.id === activeSectionId) ?? sections[0];
   const rangeRows = useMemo(() => buildRangeRows(abcVoices), [abcVoices]);
@@ -492,6 +510,10 @@ export function Studio() {
       if (!parsedArrangement.success) {
         throw new Error("AI編曲の応答形式が正しくありません。");
       }
+      setChordPlansBySection((current) => ({
+        ...current,
+        [section.id]: parsedArrangement.data.chords.map((item) => item.chord),
+      }));
       if (abcContentRef.current !== sourceAbc) {
         throw new Error("生成中に楽譜が変更されたため、結果を反映しませんでした。");
       }
@@ -507,6 +529,75 @@ export function Studio() {
       setStatusMessage(error instanceof Error ? error.message : "AI編曲に失敗しました。");
     } finally {
       setIsGeneratingArrangement(false);
+    }
+  };
+
+  const revoiceFromChords = (section: ArrangementSection) => {
+    const chordPlan = chordPlansBySection[section.id]
+      ?? Array.from({ length: section.endMeasure - section.startMeasure + 1 }, () => "C");
+    if (chordPlan.length !== section.endMeasure - section.startMeasure + 1) {
+      setStatusMessage("コード進行の小節数がセクションと一致しません。");
+      return;
+    }
+    const leadVoice = abcVoices.find((voice) =>
+      /\b(lead|melody)\b/i.test(`${voice.name} ${voice.id}`),
+    ) ?? abcVoices[0];
+    if (!leadVoice) {
+      setStatusMessage("Lead の ABC ボイスが見つかりません。");
+      return;
+    }
+    try {
+      const leadAbc = extractVoiceMeasureRange(
+        abcContent,
+        leadVoice.name,
+        section.startMeasure,
+        section.endMeasure,
+      );
+      const meter = /^M:\s*([^\s]+)/m.exec(abcContent)?.[1] ?? "4/4";
+      const noteLength = /^L:\s*(\d+\s*\/\s*\d+)/m.exec(abcContent)?.[1]?.replace(/\s/g, "") ?? "1/8";
+      const key = /^K:\s*([^\s]+)/m.exec(abcContent)?.[1] ?? "C";
+      const parts = section.parts.map((name) => {
+        const voice = abcVoices.find((candidate) =>
+          candidate.name.toLowerCase() === name.toLowerCase()
+            || candidate.id.toLowerCase() === name.toLowerCase()
+            || presetForVoice(candidate) === name,
+        );
+        const range = memberRanges[voice?.id ?? name]
+          ?? memberRanges[voice?.name ?? name]
+          ?? getDefaultMemberRange(name, voice?.id);
+        return {
+          name,
+          minMidi: range.minMidi,
+          maxMidi: range.maxMidi,
+        };
+      });
+      const measures: ArrangementBlueprintMeasure[] = chordPlan.map((chord) => ({
+        chord: chord.trim() || "C",
+        rhythmPreset: "whole",
+        syllables: ["oo"],
+        bassSyllables: ["bom"],
+      }));
+      const revoiced = voiceChordProgression({
+        measures,
+        parts,
+        leadAbc,
+        keySignature: key,
+        timeSignature: meter,
+        noteLength,
+        mode: section.mode,
+      });
+      arrangementUndoRef.current = abcContent;
+      setCanUndoArrangement(true);
+      setAbcContent(writeSectionMarkers(
+        mergeArrangementIntoAbc(abcContent, section, revoiced),
+        sections,
+      ));
+      setSaveState("dirty");
+      setRenderError("");
+      setActiveLowerPanel("ranges");
+      setStatusMessage(`${section.name} をコード進行から即座に再ボイシングしました。`);
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : "再ボイシングに失敗しました。");
     }
   };
 
@@ -1103,6 +1194,57 @@ export function Studio() {
                         <option value="rhythmic">rhythmic · リズミカル刻み</option>
                         <option value="homophonic">homophonic · 字ハモ</option>
                       </select>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[9px] font-semibold uppercase tracking-[0.08em] text-zinc-500">
+                            コード進行
+                          </span>
+                          <button
+                            type="button"
+                            disabled={section.parts.length === 0}
+                            onClick={() => revoiceFromChords(section)}
+                            className="h-6 border border-zinc-300 px-2 font-mono text-[9px] text-zinc-700 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            コードから再ボイシング
+                          </button>
+                        </div>
+                        <div className="flex gap-1 overflow-x-auto pb-0.5">
+                          {Array.from(
+                            { length: section.endMeasure - section.startMeasure + 1 },
+                            (_, index) => {
+                              const absoluteMeasure = section.startMeasure + index;
+                              const savedPlan = chordPlansBySection[section.id] ?? [];
+                              const chord = savedPlan[index] ?? "C";
+                              return (
+                                <label
+                                  key={`${section.id}-${absoluteMeasure}`}
+                                  className="flex shrink-0 items-center gap-1 border border-zinc-200 bg-white px-1.5 py-1"
+                                >
+                                  <span className="font-mono text-[9px] tabular-nums text-zinc-400">
+                                    {absoluteMeasure}
+                                  </span>
+                                  <input
+                                    aria-label={`${section.name} ${absoluteMeasure}小節目のコード`}
+                                    value={chord}
+                                    onChange={(event) => {
+                                      const next = [...(chordPlansBySection[section.id] ?? [])];
+                                      while (next.length < section.endMeasure - section.startMeasure + 1) {
+                                        next.push("C");
+                                      }
+                                      next[index] = event.target.value;
+                                      setChordPlansBySection((current) => ({
+                                        ...current,
+                                        [section.id]: next,
+                                      }));
+                                    }}
+                                    className="h-5 w-12 border-0 bg-transparent px-1 font-mono text-[10px] tabular-nums text-zinc-800 outline-none"
+                                  />
+                                </label>
+                              );
+                            },
+                          )}
+                        </div>
+                      </div>
                       <div className="flex items-center gap-2">
                         {arrangementPartNames.map((part) => (
                           <label key={part} className="flex items-center gap-1 text-[9px] text-zinc-600">
@@ -1253,8 +1395,11 @@ export function Studio() {
               </div>
             </div>
             {activeLowerPanel === "mixer" ? (
-              <div className="grid min-h-0 flex-1 grid-cols-4 divide-x divide-zinc-200 overflow-auto">
-                {parts.map((part) => {
+              <div
+                className="grid min-h-0 flex-1 divide-x divide-zinc-200 overflow-auto"
+                style={{ gridTemplateColumns: `repeat(${visibleMixerParts.length || 1}, minmax(180px, 1fr))` }}
+              >
+                {visibleMixerParts.map((part) => {
                   const isMuted = mutedParts.includes(part.id);
                   return (
                     <div key={part.id} className="px-4 py-3">
